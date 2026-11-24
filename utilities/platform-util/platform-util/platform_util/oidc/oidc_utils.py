@@ -378,6 +378,10 @@ def get_apiserver_oidc_args():
             if '://' in before_match:
                 return full_match
 
+            # Skip if the bracket opens a quoted scalar, e.g. "[1234::5]:6789"
+            if match_start > 0 and yaml_content[match_start - 1] in ('"', "'"):
+                return full_match
+
             content = match.group(1)
             items = []
             current = ''
