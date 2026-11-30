@@ -7,12 +7,31 @@
 package rekey
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 
 	clientapi "github.com/openbao/openbao/api/v2"
 	baoConfig "opendev.org/starlingx/utilities/openbao-monitor/config"
 )
+
+// ErrKeysRejected means the server answered the final threshold shard with an
+// error, so the submitted keys were not accepted.
+var ErrKeysRejected = errors.New("server rejected the unseal keys")
+
+// isKeysRejection reports whether err is the server's answer to wrong keys.
+// OpenBao reports no machine-readable reason. The legacy /sys/rekey API
+// (before 2.5) answers 500 and /sys/rotate/root answers 400. Any other
+// status or a transport error is not a rejection and stops the rekey.
+func isKeysRejection(err error) bool {
+	var responseErr *clientapi.ResponseError
+	if !errors.As(err, &responseErr) {
+		return false
+	}
+	return responseErr.StatusCode == http.StatusBadRequest ||
+		responseErr.StatusCode == http.StatusInternalServerError
+}
 
 // State represents the rekey process state machine states.
 type State int
@@ -69,10 +88,13 @@ type ConfigLoader interface {
 
 // RekeyProcess manages the rekey lifecycle as a deterministic state machine.
 type RekeyProcess struct {
-	Config            ConfigLoader
-	State             State
-	NewShares         int
-	Threshold         int
+	Config    ConfigLoader
+	State     State
+	NewShares int
+	Threshold int
+	// SourceGeneration names the generation whose unseal keys are submitted.
+	// Empty means the current key pointer.
+	SourceGeneration  string
 	Nonce             string // Stored nonce from rekey init
 	VerificationNonce string // Stored nonce from rekey update (for verification step)
 
@@ -130,7 +152,11 @@ func (r *RekeyProcess) SubmitShards(sys SysAPI) (*clientapi.RekeyUpdateResponse,
 	slog.Debug("Submitting shards for rekey", "threshold", r.Threshold)
 
 	// Load the current generation's keys
-	genSecret, err := r.Config.LoadGenerationSecret(r.Config.GetCurrentKeySecret())
+	source := r.SourceGeneration
+	if source == "" {
+		source = r.Config.GetCurrentKeySecret()
+	}
+	genSecret, err := r.Config.LoadGenerationSecret(source)
 	if err != nil {
 		return nil, r.abortAndConfirm(sys, fmt.Errorf("failed to load generation secret for rekey: %w", err))
 	}
@@ -162,7 +188,11 @@ func (r *RekeyProcess) SubmitShards(sys SysAPI) (*clientapi.RekeyUpdateResponse,
 	for i := progress; i < required; i++ {
 		resp, err := sys.RekeyUpdate(genSecret.Keys[i], r.Nonce)
 		if err != nil {
-			return nil, r.abortAndConfirm(sys, fmt.Errorf("failed to submit shard %d during rekey: %w", i, err))
+			cause := fmt.Errorf("failed to submit shard %d during rekey: %w", i, err)
+			if i == required-1 && isKeysRejection(err) {
+				cause = fmt.Errorf("%w from generation %q: %w", ErrKeysRejected, source, cause)
+			}
+			return nil, r.abortAndConfirm(sys, cause)
 		}
 
 		if resp == nil {
@@ -298,7 +328,7 @@ func (r *RekeyProcess) abortAndConfirm(sys SysAPI, cause error) error {
 	if err := r.CancelAndConfirm(sys); err != nil {
 		return fmt.Errorf("rekey cancellation for issue '%v' failed: %w", cause, err)
 	}
-	return fmt.Errorf("rekey cancelled. reason: %v", cause)
+	return fmt.Errorf("rekey cancelled. reason: %w", cause)
 }
 
 func (r *RekeyProcess) CancelAndConfirm(sys SysAPI) error {

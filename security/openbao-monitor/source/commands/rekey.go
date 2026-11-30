@@ -7,11 +7,14 @@
 package baoCommands
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 
+	clientapi "github.com/openbao/openbao/api/v2"
 	"github.com/pingcap/failpoint"
 	"github.com/spf13/cobra"
+	baoConfig "opendev.org/starlingx/utilities/openbao-monitor/config"
 	"opendev.org/starlingx/utilities/openbao-monitor/rekey"
 )
 
@@ -80,40 +83,25 @@ Requires --k8s flag since the new generation secret must be stored in Kubernetes
 		// The openbao client's Sys() satisfies the rekey.SysAPI interface
 		sys := newClient.Sys()
 
-		// Create the rekey process
-		proc := &rekey.RekeyProcess{
-			Config:    &globalConfig,
-			State:     rekey.StateIdle,
-			NewShares: rekeyShares,
-			Threshold: rekeyThreshold,
-		}
-
-		// Check if a rekey is already in progress
-		inProgress, err := proc.CheckInProgress(sys)
+		// Clear any rekey left on the server by an earlier run. The rekey
+		// process proper is created by StartAndSubmitRekey.
+		cleaner := &rekey.RekeyProcess{Config: &globalConfig}
+		inProgress, err := cleaner.CheckInProgress(sys)
 		if err != nil {
 			return fmt.Errorf("failed to check rekey status: %w", err)
 		}
 		if inProgress {
-			if err := proc.CancelAndConfirm(sys); err != nil {
+			if err := cleaner.CancelAndConfirm(sys); err != nil {
 				return fmt.Errorf("did not cancel in-progress rekey: %w", err)
 			}
 			slog.Info("In-progress rekey canceled", "host", host)
 		}
 
-		// Step 1: Initiate rekey
 		slog.Info("Initiating rekey", "host", host, "shares", rekeyShares, "threshold", rekeyThreshold)
 
-		err = proc.Start(sys)
+		proc, response, err := StartAndSubmitRekey(&globalConfig, sys, rekeyShares, rekeyThreshold)
 		if err != nil {
-			return fmt.Errorf("failed to initiate rekey: %w", err)
-		}
-
-		// Step 2: Submit shards
-		slog.Info("Submitting unseal key shards for rekey")
-
-		response, err := proc.SubmitShards(sys)
-		if err != nil {
-			return fmt.Errorf("failed to submit shards during rekey: %w", err)
+			return err
 		}
 
 		// Failpoint 1: Rekey: After Shards Submitted, Before K8s Store
@@ -165,6 +153,74 @@ Requires --k8s flag since the new generation secret must be stored in Kubernetes
 		return nil
 	},
 	PersistentPostRunE: cleanCmd,
+}
+
+// rekeyCandidates lists the generations whose keys may be live on the server:
+// the current pointer first, then any newer generations, newest first. A
+// newer generation is live when a crash left the pointer behind a rekey the
+// server already applied.
+func rekeyCandidates(cfg *baoConfig.MonitorConfig) ([]string, error) {
+	current := cfg.GetCurrentKeySecret()
+	gens, err := cfg.ListGenerationSecrets()
+	if err != nil {
+		return nil, fmt.Errorf("failed to list generation secrets: %w", err)
+	}
+	candidates := []string{current}
+	for i := len(gens) - 1; i >= 0 && gens[i] != current; i-- {
+		candidates = append(candidates, gens[i])
+	}
+	return candidates, nil
+}
+
+// StartAndSubmitRekey initiates a rekey and submits shards from the current
+// generation. If the server rejects the keys on the final shard, it retries
+// with each newer generation, and repairs the current key pointer to the one
+// the server accepts. Other failures stop the run. On success the server rekey
+// is waiting for verification, and the returned process holds the nonce for it.
+func StartAndSubmitRekey(cfg *baoConfig.MonitorConfig, sys rekey.SysAPI, shares, threshold int) (*rekey.RekeyProcess, *clientapi.RekeyUpdateResponse, error) {
+	candidates, err := rekeyCandidates(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	pointer := candidates[0]
+	var rejections []error
+
+	for _, name := range candidates {
+		proc := &rekey.RekeyProcess{
+			Config:           cfg,
+			State:            rekey.StateIdle,
+			NewShares:        shares,
+			Threshold:        threshold,
+			SourceGeneration: name,
+		}
+		if err := proc.Start(sys); err != nil {
+			return nil, nil, fmt.Errorf("failed to initiate rekey: %w", err)
+		}
+
+		slog.Info("Submitting unseal key shards for rekey", "generation", name)
+		response, err := proc.SubmitShards(sys)
+		if errors.Is(err, rekey.ErrKeysRejected) {
+			slog.Warn("Server did not accept the keys of this generation", "generation", name, "err", err)
+			rejections = append(rejections, err)
+			continue
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to submit shards during rekey: %w", err)
+		}
+
+		if name != pointer {
+			if err := cfg.ActivateGeneration(name, nil); err != nil {
+				if cancelErr := proc.CancelInProgress(sys); cancelErr != nil {
+					return nil, nil, fmt.Errorf("pointer repair to %q failed (%v) and cancellation also failed: %w", name, err, cancelErr)
+				}
+				return nil, nil, fmt.Errorf("rekey cancelled: failed to repair current key pointer to %q: %w", name, err)
+			}
+			slog.Warn("Repaired stale current key pointer", "from", pointer, "to", name)
+		}
+		return proc, response, nil
+	}
+
+	return nil, nil, fmt.Errorf("server accepted the keys of none of the candidate generations: %w", errors.Join(rejections...))
 }
 
 var rekeyStatusCmd = &cobra.Command{

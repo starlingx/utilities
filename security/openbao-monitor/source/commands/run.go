@@ -93,8 +93,8 @@ var runCmd = &cobra.Command{
 	Use:   "run",
 	Short: "Full lifecycle management loop for OpenBao",
 	Long: `Run the full OpenBao lifecycle management loop. This replaces the bash
-main loop and handles: init detection, unseal, raft join, rekey-in-progress
-recovery, and periodic healthchecks.
+main loop and handles: init detection, unseal, raft join, and periodic
+healthchecks.
 
 On startup:
   - Discover/validate current generation from Kubernetes
@@ -103,7 +103,6 @@ Each iteration:
   - Refresh pod addresses from Kubernetes
   - Load current generation secret
   - For each server: check health, handle init/sealed/raft-join
-  - Check for rekey-in-progress and drive to completion
   - Sleep WaitInterval seconds before next iteration`,
 	PersistentPreRunE:  setupCmd,
 	PersistentPostRunE: cleanCmd,
@@ -129,7 +128,7 @@ Each iteration:
 
 // runMainLoop implements the full lifecycle management loop.
 // On startup: discovers current generation, runs one-time startup phase (init+join).
-// Then enters infinite loop unsealing servers and checking for rekey-in-progress.
+// Then enters infinite loop unsealing servers.
 func runMainLoop(cfg *baoConfig.MonitorConfig, k8sConfig *rest.Config) error {
 	// Set up context with signal handling for clean shutdown
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -325,7 +324,7 @@ func DiscoverCurrentGeneration(cfg *baoConfig.MonitorConfig, k8sConfig *rest.Con
 }
 
 // runIteration performs a single pass of the run loop:
-// refresh pods, load generation secret, check each server, handle rekey.
+// refresh pods, load generation secret, check each server.
 func runIteration(cfg *baoConfig.MonitorConfig, k8sConfig *rest.Config, trackers map[string]*UnsealEscalationTracker) error {
 	// Refresh pod addresses from Kubernetes
 	k8sAvailable := true
@@ -410,13 +409,6 @@ func runIteration(cfg *baoConfig.MonitorConfig, k8sConfig *rest.Config, trackers
 		if cfg.CurrentKeySecret != activeGeneration {
 			activeGeneration = cfg.CurrentKeySecret
 			genSecret = cfg.GetLoadedGenerationSecret()
-		}
-	}
-
-	// Check for rekey-in-progress and drive to completion
-	if k8sAvailable {
-		if err := HandleRekeyIfNeeded(cfg, genSecret); err != nil {
-			slog.Error("Error checking rekey status", "err", err)
 		}
 	}
 
