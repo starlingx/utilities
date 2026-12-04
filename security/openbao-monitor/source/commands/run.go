@@ -27,6 +27,9 @@ import (
 // waitInterval is the seconds between monitoring iterations.
 var waitInterval int
 
+// serverReplicas is the number of server pods startup waits for before init.
+var serverReplicas int
+
 // heartbeatPath is the file touched by the run loop to signal liveness to
 // the kubelet probe. The bash health_check function checks this file age.
 const heartbeatPath = "/workdir/health/heartbeat"
@@ -180,53 +183,97 @@ func runMainLoop(cfg *baoConfig.MonitorConfig, k8sConfig *rest.Config) error {
 // raftJoinStartupAttempts bounds per-follower join retries: 12 × 5s ≈ 1 min.
 const raftJoinStartupAttempts = 12
 
+// ServerProbeResult is one observation of the server pods.
+type ServerProbeResult struct {
+	Listed      int  // server pods that have an address
+	Reached     bool // at least one server answered a health check
+	Initialized bool // a server reported itself initialized
+}
+
+// ServerProbe refreshes the server list and health-checks it. Errors are retried.
+type ServerProbe func() (ServerProbeResult, error)
+
+// WaitForServers polls probe until one server has answered a health check and
+// at least want servers are listed with an address. The other servers may not
+// answer yet; the startup join retries cover that. It returns true as soon as
+// one server is initialized. It has no time limit; heartbeat keeps the
+// liveness probe from killing the manager meanwhile.
+func WaitForServers(ctx context.Context, want int, interval time.Duration, probe ServerProbe, heartbeat func()) (bool, error) {
+	var last ServerProbeResult
+	logged := false
+	for {
+		res, err := probe()
+		if err != nil {
+			slog.Debug("Startup: server probe failed, retrying", "err", err)
+		} else {
+			if res.Initialized {
+				return true, nil
+			}
+			if res.Reached && res.Listed >= want {
+				return false, nil
+			}
+			if !logged || res != last {
+				slog.Info("Startup: waiting for servers",
+					"listed", res.Listed, "want", want, "reached", res.Reached)
+				last, logged = res, true
+			}
+		}
+		heartbeat()
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
+// probeServers refreshes the pod list and health-checks each listed server.
+// Per-server failures only leave Reached false.
+func probeServers(cfg *baoConfig.MonitorConfig, k8sConfig *rest.Config) (ServerProbeResult, error) {
+	var res ServerProbeResult
+	if err := cfg.MigratePodConfig(k8sConfig); err != nil {
+		return res, fmt.Errorf("refreshing pod config: %w", err)
+	}
+	res.Listed = len(cfg.ServerAddresses)
+	for host := range maps.Keys(cfg.ServerAddresses) {
+		client, err := cfg.SetupClient(host)
+		if err != nil {
+			slog.Debug("Startup: failed to setup client", "host", host, "err", err)
+			continue
+		}
+		health, err := checkHealth(host, client)
+		if err != nil {
+			slog.Debug("Startup: health check failed", "host", host, "err", err)
+			continue
+		}
+		res.Reached = true
+		if health.Initialized {
+			// Sealed is ignored: the main loop unseals it.
+			slog.Info("Startup: found initialized server, init previously completed",
+				"host", host, "sealed", health.Sealed)
+			res.Initialized = true
+			return res, nil
+		}
+	}
+	return res, nil
+}
+
 // startupPhase performs one-time initialization before the main monitoring loop.
-// If any server is already initialized, init was done before and we return,
-// leaving unseal to the main loop. Only when NO server has been initialized do
-// we init the first one and join the other followers.
+// If any server is already initialized we return and leave unseal to the main
+// loop. Otherwise we wait for all server pods, init the first and join the rest.
 //
 // Join runs only here and in the joinRaft CLI, never in the steady-state loop:
 // a replaced pod rejoins from its persisted Raft data and only needs unsealing.
 func startupPhase(ctx context.Context, cfg *baoConfig.MonitorConfig, k8sConfig *rest.Config) error {
 	slog.Info("Startup phase: checking cluster initialization state")
 
-	// Wait for pod addresses to be available from Kubernetes
-	if err := cfg.MigratePodConfig(k8sConfig); err != nil {
-		return fmt.Errorf("startup: failed to refresh pod config: %w", err)
+	probe := func() (ServerProbeResult, error) { return probeServers(cfg, k8sConfig) }
+	initialized, err := WaitForServers(ctx, serverReplicas, time.Duration(waitInterval)*time.Second, probe, touchHeartbeat)
+	if err != nil {
+		return fmt.Errorf("startup: waiting for servers: %w", err)
 	}
-
-	// Check each server — if ANY is already initialized, init was already done.
-	// We deliberately ignore seal status: a sealed-but-initialized server still
-	// proves that initialization completed previously. The main loop will unseal it.
-	//
-	// Track whether we successfully reached at least one server: failing to
-	// connect (SetupClient) or failing a health check is NOT the same as a
-	// server being uninitialized. We must not fall through to init unless at
-	// least one server was actually queried successfully.
-	reachedAny := false
-	for host := range maps.Keys(cfg.ServerAddresses) {
-		client, err := cfg.SetupClient(host)
-		if err != nil {
-			slog.Error("Startup: failed to setup client", "host", host, "err", err)
-			continue
-		}
-		health, err := checkHealth(host, client)
-		if err != nil {
-			slog.Error("Startup: health check failed", "host", host, "err", err)
-			continue
-		}
-		reachedAny = true
-		if health.Initialized {
-			slog.Info("Startup: found initialized server, init previously completed",
-				"host", host, "sealed", health.Sealed)
-			return nil
-		}
-	}
-
-	// If we could not reach any server, we cannot determine initialization
-	// state — do not proceed to init. Return an error so the caller retries.
-	if !reachedAny {
-		return fmt.Errorf("startup: could not reach any server — cannot determine initialization state")
+	if initialized {
+		return nil
 	}
 
 	// No initialized server found — perform first-time initialization
@@ -711,6 +758,7 @@ func UnsealWithGenKeys(client *clientapi.Client, genSecret *baoConfig.Generation
 
 func init() {
 	runCmd.Flags().IntVar(&waitInterval, "waitInterval", 5, "wait time in seconds between each check iteration")
+	runCmd.Flags().IntVar(&serverReplicas, "server-replicas", 1, "number of server pods to wait for before the first init")
 	runCmd.Flags().IntVar(&secretShares, "secret-shares", 5, "The number of shares that the root key will split to")
 	runCmd.Flags().IntVar(&secretThreshold, "secret-threshold", 3, "The number of shares required to unseal")
 	RootCmd.AddCommand(runCmd)
