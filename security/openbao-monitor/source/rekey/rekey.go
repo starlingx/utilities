@@ -73,7 +73,6 @@ type SysAPI interface {
 	RekeyUpdate(shard, nonce string) (*clientapi.RekeyUpdateResponse, error)
 	RekeyCancel() error
 	RekeyVerificationUpdate(shard, nonce string) (*clientapi.RekeyVerificationUpdateResponse, error)
-	RekeyVerificationStatus() (*clientapi.RekeyVerificationStatusResponse, error)
 }
 
 // ConfigLoader abstracts the config operations needed by the rekey process.
@@ -310,18 +309,8 @@ func (r *RekeyProcess) CheckInProgress(sys SysAPI) (bool, error) {
 		return false, fmt.Errorf("nil rekey status response")
 	}
 
-	if status.Started {
-		return true, nil
-	}
-
-	verification, err := sys.RekeyVerificationStatus()
-	if err != nil {
-		return false, fmt.Errorf("failed to check rekey verification status: %w", err)
-	}
-	if verification == nil {
-		return false, fmt.Errorf("nil rekey verification status response")
-	}
-	return verification.Started, nil
+	// Started is also true during the verification phase.
+	return status.Started, nil
 }
 
 func (r *RekeyProcess) abortAndConfirm(sys SysAPI, cause error) error {

@@ -323,6 +323,34 @@ func DiscoverCurrentGeneration(cfg *baoConfig.MonitorConfig, k8sConfig *rest.Con
 	return nil
 }
 
+// RefreshCurrentGeneration adopts the pointer secret's generation when it
+// differs from the cached one, e.g. after a rekey run by another process.
+// A read failure keeps the cached value.
+func RefreshCurrentGeneration(cfg *baoConfig.MonitorConfig) {
+	pointer, err := cfg.LoadCurrentKeyPointer()
+	if err != nil {
+		slog.Debug("Failed to refresh current key pointer, keeping cached generation", "err", err)
+		return
+	}
+	if pointer == "" || pointer == cfg.CurrentKeySecret {
+		return
+	}
+	slog.Info("Current generation changed in pointer secret",
+		"previous", cfg.CurrentKeySecret, "current", pointer)
+	cfg.CurrentKeySecret = pointer
+}
+
+// hasPendingPointerRepair reports whether a recovery left the pointer secret
+// stale; refreshing from it would revert the recovered generation.
+func hasPendingPointerRepair(trackers map[string]*UnsealEscalationTracker) bool {
+	for _, t := range trackers {
+		if t.pendingName != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // runIteration performs a single pass of the run loop:
 // refresh pods, load generation secret, check each server.
 func runIteration(cfg *baoConfig.MonitorConfig, k8sConfig *rest.Config, trackers map[string]*UnsealEscalationTracker) error {
@@ -367,6 +395,8 @@ func runIteration(cfg *baoConfig.MonitorConfig, k8sConfig *rest.Config, trackers
 			slog.Error("Failed to discover current generation", "err", err)
 			return nil
 		}
+	} else if !hasPendingPointerRepair(trackers) {
+		RefreshCurrentGeneration(cfg)
 	}
 
 	if k8sAvailable && cfg.CurrentKeySecret != "" {
