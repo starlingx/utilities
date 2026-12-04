@@ -416,7 +416,7 @@ func (c *MonitorConfig) LoadGenerationSecret(secretName string) (*GenerationSecr
 			field.ErrorList{field.Invalid(field.NewPath("data"), nil, err.Error())})
 	}
 
-	slog.Info("Generation secret loaded successfully", "name", secretName)
+	slog.Debug("Generation secret loaded successfully", "name", secretName)
 	return &genSecret, nil
 }
 

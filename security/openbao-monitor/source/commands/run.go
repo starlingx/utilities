@@ -308,7 +308,7 @@ func DiscoverCurrentGeneration(cfg *baoConfig.MonitorConfig, k8sConfig *rest.Con
 	}
 
 	if len(gens) == 0 {
-		slog.Info("No pointer secret and no generation secrets found, waiting for init")
+		slog.Debug("No pointer secret and no generation secrets found, waiting for init")
 		return nil
 	}
 
@@ -498,7 +498,7 @@ func processServer(cfg *baoConfig.MonitorConfig, host string, genSecret *baoConf
 	case !health.Initialized:
 		// Join is startup-only; the loop does not join servers to the cluster.
 		// A replaced pod returns initialized-and-sealed (handled below).
-		slog.Info("Server uninitialized; not joining from monitor loop", "host", host)
+		slog.Debug("Server uninitialized; not joining from monitor loop", "host", host)
 
 	case health.Sealed:
 		slog.Info("Server is sealed, attempting unseal", "host", host)
@@ -512,7 +512,7 @@ func processServer(cfg *baoConfig.MonitorConfig, host string, genSecret *baoConf
 			} else if !isUnsealCandidateRejection(err) {
 				return fmt.Errorf("unseal attempt with current generation failed for host %v: %v", host, err)
 			}
-			slog.Debug("Unseal failed with current generation", "host", host, "currentGen", cfg.CurrentKeySecret)
+			slog.Warn("Unseal failed with current generation", "host", host, "currentGen", cfg.CurrentKeySecret)
 		} else {
 			slog.Debug("No usable current generation loaded", "host", host, "currentGen", cfg.CurrentKeySecret)
 		}
